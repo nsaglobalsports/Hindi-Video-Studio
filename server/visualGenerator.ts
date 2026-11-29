@@ -11,9 +11,90 @@ export interface SceneVisualAsset {
   filePath: string;
   source: 'ai_horde' | 'wikimedia' | 'procedural_3d';
   englishPrompt: string;
+  /** असली फोटो/AI इमेज है (True) या ऑफ़लाइन ग्राफिक (False); motionInfographic के hasPhotoBackground के लिए */
+  isPhotographic?: boolean;
+  /** Wikipedia/Commons फोटो का credit ("लेखक / लाइसेंस / Wikimedia Commons") */
+  attribution?: string;
+  /** फोटो का लाइसेंस, जैसे "CC BY-SA 4.0" */
+  license?: string;
+  /** इस Scene का visual बनाने में लगा कुल समय (ms) */
+  elapsedMs?: number;
 }
 
+/**
+ * Visual कहां से आए:
+ *  - 'auto'    : AI इमेज (Stable Horde) -> फोटो (Wikipedia/Commons) -> ऑफ़लाइन ग्राफिक  (पहले जैसा)
+ *  - 'offline' : कोई नेटवर्क कॉल नहीं; null लौटता है, यानी server.ts का ऑफ़लाइन ग्राफिक चलता है
+ *  - 'ai'      : सिर्फ़ AI इमेज
+ *  - 'photos'  : सिर्फ़ मुक्त-लाइसेंस फोटो
+ * डिफ़ॉल्ट env HVS_VISUAL_MODE से, नहीं तो 'auto'।
+ */
+export type VisualMode = 'auto' | 'offline' | 'ai' | 'photos';
+
+export function resolveVisualMode(requested?: string | null): VisualMode {
+  const raw = (requested ?? process.env.HVS_VISUAL_MODE ?? 'auto').toString().trim().toLowerCase();
+  return raw === 'offline' || raw === 'ai' || raw === 'photos' ? raw : 'auto';
+}
+
+const DEFAULT_VISUAL_BUDGET_MS = 60000;
+
+function resolveBudgetMs(requested?: number): number {
+  const fromEnv = Number.parseInt(process.env.HVS_VISUAL_BUDGET_MS ?? '', 10);
+  const value = requested ?? (Number.isFinite(fromEnv) ? fromEnv : DEFAULT_VISUAL_BUDGET_MS);
+  return Math.min(180000, Math.max(8000, value));
+}
+
+/** एक Scene के पूरे visual काम (अनुवाद + AI + फोटो) की कुल समय-सीमा */
+function createDeadline(budgetMs: number) {
+  const end = Date.now() + budgetMs;
+  return {
+    remaining: () => Math.max(0, end - Date.now()),
+    expired: () => Date.now() >= end,
+  };
+}
+type Deadline = ReturnType<typeof createDeadline>;
+
 const SLEEP = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+interface PhotoHit {
+  url: string;
+  attribution: string;
+  license: string;
+}
+
+/** सिर्फ़ मुक्त लाइसेंस (CC0, Public domain, CC BY, CC BY-SA, GFDL); NC/ND/fair-use नहीं */
+function isFreeLicense(name: string): boolean {
+  const n = name.trim().toLowerCase();
+  if (!n) return false;
+  if (/(^|[\s-])(nc|nd)([\s-]|$)|non-?commercial|no[ -]derivs?|fair use|all rights reserved/.test(n)) {
+    return false;
+  }
+  return /^(cc0|public domain|pd[\s-]|pd$|cc[\s-]by|gfdl|free art|attribution)/.test(n);
+}
+
+function stripHtml(input: string): string {
+  return input
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;/g, "'")
+    .replace(/&nbsp;/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+type CommonsMeta = Record<string, { value?: string } | undefined> | undefined;
+
+/** extmetadata से (लाइसेंस, credit) निकालता है; मुक्त न हो या पाबंदी हो तो null */
+function readFreeLicense(meta: CommonsMeta): { license: string; attribution: string } | null {
+  if (!meta) return null;
+  const license = (meta.LicenseShortName?.value ?? '').trim();
+  if (!isFreeLicense(license)) return null;
+  if ((meta.NonFree?.value ?? '').toLowerCase() === 'true') return null;
+  if ((meta.Restrictions?.value ?? '').trim()) return null;
+  const artist = stripHtml(meta.Artist?.value ?? '').slice(0, 80) || 'Unknown author';
+  return { license, attribution: `${artist} / ${license} / Wikimedia Commons` };
+}
 
 const BLOCKED_HORDE_KEYWORDS = [
   'nsfw',
@@ -308,7 +389,12 @@ async function pollStableHordeResult(jobId: string, maxWaitMs = 34000): Promise<
   const deadline = start + maxWaitMs;
   while (Date.now() < deadline) {
     try {
-      const res = await fetch(`https://stablehorde.net/api/v2/generate/status/${jobId}`);
+      const pollController = new AbortController();
+      const pollTimer = setTimeout(() => pollController.abort(), 8000);
+      const res = await fetch(`https://stablehorde.net/api/v2/generate/status/${jobId}`, {
+        signal: pollController.signal,
+      });
+      clearTimeout(pollTimer);
       if (res.ok) {
         const data = (await res.json()) as {
           done?: boolean;
@@ -369,13 +455,13 @@ function buildSearchQueries(englishPrompt: string): string[] {
 const NON_SCENE_URL_REGEX =
   /(?:patch|logo|icon|emblem|flag|seal|diagram|chart|signature|comparison|insignia|crest|coat_of_arms|locator)/i;
 
-async function queryWikimediaBitmap(query: string): Promise<string | null> {
+async function queryWikimediaBitmap(query: string): Promise<PhotoHit | null> {
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 6500);
     const url = `https://commons.wikimedia.org/w/api.php?action=query&generator=search&gsrnamespace=6&gsrsearch=${encodeURIComponent(
       `${query} filetype:bitmap`
-    )}&gsrlimit=8&prop=imageinfo&iiprop=url|mime|dimensions&iiurlwidth=1024&format=json`;
+    )}&gsrlimit=8&prop=imageinfo&iiprop=url|mime|dimensions|extmetadata&iiextmetadatafilter=LicenseShortName|Artist|NonFree|Restrictions&iiurlwidth=1024&format=json`;
     const res = await fetch(url, {
       signal: controller.signal,
       headers: { 'User-Agent': 'HindiVideoStudio/1.0' },
@@ -395,6 +481,7 @@ async function queryWikimediaBitmap(query: string): Promise<string | null> {
               mime?: string;
               width?: number;
               height?: number;
+              extmetadata?: Record<string, { value?: string } | undefined>;
             }>;
           }
         >;
@@ -410,8 +497,12 @@ async function queryWikimediaBitmap(query: string): Promise<string | null> {
       const mime = info.mime || '';
       if (!mime.startsWith('image/jpeg') && !mime.startsWith('image/png')) continue;
       if ((info.width ?? 0) < 400 || (info.height ?? 0) < 280) continue;
+      const free = readFreeLicense(info.extmetadata);
+      if (!free) continue;
       const chosen = info.thumburl || info.url;
-      if (chosen && !NON_SCENE_URL_REGEX.test(chosen)) return chosen;
+      if (chosen && !NON_SCENE_URL_REGEX.test(chosen)) {
+        return { url: chosen, attribution: free.attribution, license: free.license };
+      }
     }
     return null;
   } catch {
@@ -419,13 +510,15 @@ async function queryWikimediaBitmap(query: string): Promise<string | null> {
   }
 }
 
-async function queryWikipediaLeadImage(query: string): Promise<string | null> {
+async function fetchCommonsFileLicense(
+  fileName: string
+): Promise<{ license: string; attribution: string } | null> {
   try {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 5500);
-    const url = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
-      query
-    )}&gsrlimit=6&prop=pageimages&piprop=thumbnail&pithumbsize=1024&format=json`;
+    const timer = setTimeout(() => controller.abort(), 5000);
+    const url = `https://commons.wikimedia.org/w/api.php?action=query&titles=${encodeURIComponent(
+      `File:${fileName}`
+    )}&prop=imageinfo&iiprop=extmetadata&iiextmetadatafilter=LicenseShortName|Artist|NonFree|Restrictions&format=json`;
     const res = await fetch(url, {
       signal: controller.signal,
       headers: { 'User-Agent': 'HindiVideoStudio/1.0' },
@@ -437,22 +530,60 @@ async function queryWikipediaLeadImage(query: string): Promise<string | null> {
       query?: {
         pages?: Record<
           string,
-          { index?: number; thumbnail?: { source?: string; width?: number; height?: number } }
+          { imageinfo?: Array<{ extmetadata?: Record<string, { value?: string } | undefined> }> }
+        >;
+      };
+    };
+    const page = Object.values(json?.query?.pages || {})[0];
+    return readFreeLicense(page?.imageinfo?.[0]?.extmetadata);
+  } catch {
+    return null;
+  }
+}
+
+async function queryWikipediaLeadImage(query: string): Promise<PhotoHit | null> {
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 5500);
+    const url = `https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+      query
+    )}&gsrlimit=6&prop=pageimages&piprop=thumbnail|name&pithumbsize=1024&format=json`;
+    const res = await fetch(url, {
+      signal: controller.signal,
+      headers: { 'User-Agent': 'HindiVideoStudio/1.0' },
+    });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+
+    const json = (await res.json()) as {
+      query?: {
+        pages?: Record<
+          string,
+          {
+            index?: number;
+            pageimage?: string;
+            thumbnail?: { source?: string; width?: number; height?: number };
+          }
         >;
       };
     };
     const pages = Object.values(json?.query?.pages || {}).sort(
       (a, b) => (a.index ?? 999) - (b.index ?? 999)
     );
+    let licenseChecks = 0;
     for (const p of pages) {
       const src = p.thumbnail?.source;
       if (
         src &&
+        p.pageimage &&
         (p.thumbnail?.width ?? 0) >= 400 &&
         !src.endsWith('.svg.png') &&
         !NON_SCENE_URL_REGEX.test(src)
       ) {
-        return src;
+        if (licenseChecks >= 3) break;
+        licenseChecks += 1;
+        const free = await fetchCommonsFileLicense(p.pageimage);
+        if (free) return { url: src, attribution: free.attribution, license: free.license };
       }
     }
     return null;
@@ -461,13 +592,18 @@ async function queryWikipediaLeadImage(query: string): Promise<string | null> {
   }
 }
 
-async function fetchTopicPhotoFallbackUrl(englishPrompt: string): Promise<string | null> {
+async function fetchTopicPhotoFallback(
+  englishPrompt: string,
+  deadline: Deadline
+): Promise<PhotoHit | null> {
   const queries = buildSearchQueries(englishPrompt);
   for (const q of queries) {
+    if (deadline.remaining() < 6000) return null;
     const wikiHit = await queryWikipediaLeadImage(q);
     if (wikiHit) return wikiHit;
   }
   for (const q of queries) {
+    if (deadline.remaining() < 6000) return null;
     const commonsHit = await queryWikimediaBitmap(q);
     if (commonsHit) return commonsHit;
   }
@@ -602,6 +738,10 @@ export async function generateSceneVisualAsset(params: {
   bgH: number;
   jobDir: string;
   staggerMs: number;
+  /** 'auto' (डिफ़ॉल्ट) | 'offline' | 'ai' | 'photos'; नहीं दिया तो env HVS_VISUAL_MODE */
+  visualMode?: VisualMode | string;
+  /** एक Scene के visual के लिए कुल समय-सीमा (ms); डिफ़ॉल्ट 60000, env HVS_VISUAL_BUDGET_MS */
+  budgetMs?: number;
 }): Promise<SceneVisualAsset | null> {
   const {
     sceneNumber,
@@ -615,6 +755,14 @@ export async function generateSceneVisualAsset(params: {
     jobDir,
     staggerMs,
   } = params;
+
+  const mode = resolveVisualMode(params.visualMode);
+
+  // ऑफ़लाइन: कोई नेटवर्क कॉल नहीं (अनुवाद भी नहीं); server.ts का ऑफ़लाइन ग्राफिक चलेगा
+  if (mode === 'offline') return null;
+
+  const startedAt = Date.now();
+  const deadline = createDeadline(resolveBudgetMs(params.budgetMs));
 
   const rawPrompt = visualPrompt.trim() || voiceScript.trim();
   const englishPrompt = await translateVisualPromptToEnglish(rawPrompt);
@@ -633,31 +781,50 @@ export async function generateSceneVisualAsset(params: {
   const outPngPath = path.join(jobDir, `ai_bg_${sceneNumber}.png`);
 
   // Tier 1: Fast SFW AI image generation via Stable Horde strictly from translated Visual Prompt
-  const fastModels = await pickFastSfwModels(videoType);
-  if (fastModels && fastModels.length > 0) {
-    const hordeId = await submitStableHordeJob(positive, negative, fastModels, genW, genH);
-    if (hordeId) {
-      const imgUrl = await pollStableHordeResult(hordeId, 34000);
-      if (imgUrl && (await downloadAndPreparePng(imgUrl, outPngPath, bgW, bgH, videoType))) {
-        return {
-          kind: 'raster',
-          filePath: outPngPath,
-          source: 'ai_horde',
-          englishPrompt,
-        };
+  // समय-सीमा का एक हिस्सा फोटो वाले tier के लिए बचाकर रखा जाता है ('auto' में)
+  if (mode === 'auto' || mode === 'ai') {
+    const reserveForPhotos = mode === 'auto' ? 14000 : 3000;
+    const hordeWaitMs = Math.min(34000, deadline.remaining() - reserveForPhotos);
+
+    if (hordeWaitMs >= 9000) {
+      const fastModels = await pickFastSfwModels(videoType);
+      if (fastModels && fastModels.length > 0) {
+        const hordeId = await submitStableHordeJob(positive, negative, fastModels, genW, genH);
+        if (hordeId) {
+          const imgUrl = await pollStableHordeResult(
+            hordeId,
+            Math.min(hordeWaitMs, Math.max(6000, deadline.remaining() - reserveForPhotos))
+          );
+          if (imgUrl && (await downloadAndPreparePng(imgUrl, outPngPath, bgW, bgH, videoType))) {
+            return {
+              kind: 'raster',
+              filePath: outPngPath,
+              source: 'ai_horde',
+              englishPrompt,
+              isPhotographic: true,
+              elapsedMs: Date.now() - startedAt,
+            };
+          }
+        }
       }
     }
   }
 
-  // Tier 2: Progressive Wikipedia + Wikimedia Commons photo matched to translated Visual Prompt
-  const photoUrl = await fetchTopicPhotoFallbackUrl(englishPrompt);
-  if (photoUrl && (await downloadAndPreparePng(photoUrl, outPngPath, bgW, bgH, videoType))) {
-    return {
-      kind: 'raster',
-      filePath: outPngPath,
-      source: 'wikimedia',
-      englishPrompt,
-    };
+  // Tier 2: Wikipedia + Wikimedia Commons की मुक्त-लाइसेंस फोटो (credit के साथ)
+  if ((mode === 'auto' || mode === 'photos') && !deadline.expired()) {
+    const photo = await fetchTopicPhotoFallback(englishPrompt, deadline);
+    if (photo && (await downloadAndPreparePng(photo.url, outPngPath, bgW, bgH, videoType))) {
+      return {
+        kind: 'raster',
+        filePath: outPngPath,
+        source: 'wikimedia',
+        englishPrompt,
+        isPhotographic: true,
+        attribution: photo.attribution,
+        license: photo.license,
+        elapsedMs: Date.now() - startedAt,
+      };
+    }
   }
 
   // Tier 3: Offline procedural 3D SVG fallback
