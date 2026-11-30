@@ -7,12 +7,24 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import { GoogleGenAI } from '@google/genai';
+
+// Background SVG builder stays in scene3dRenderer (unchanged visual logic)
+import { build3DSceneBackgroundSvg } from './server/scene3dRenderer.ts';
+
+// Caption and text animation — improved module with Devanagari grapheme wrap,
+// LCS-based word timing alignment, fontsdir support, and karaoke/reveal styles.
 import {
-  build3DSceneBackgroundSvg,
   buildAnimatedScreenTextAss,
   buildCaptionOverlaySvg,
-} from './server/scene3dRenderer.ts';
-import type { VoiceWordTiming } from './server/scene3dRenderer.ts';
+  buildAssFilter,
+  resolveHindiFontsDir,
+  HINDI_FONT_FAMILY,
+} from './server/hindiTextAnimation.ts';
+import type { VoiceWordTiming, HindiTextAnimationStyle } from './server/hindiTextAnimation.ts';
+
+// Motion infographic layer — animated particles, stat cards, EQ bars, progress bar.
+import { buildMotionInfographicAss } from './server/motionInfographic.ts';
+
 import { generateTopicFacts } from './server/topicFacts.ts';
 import { generateSceneVisualAsset } from './server/visualGenerator.ts';
 import { splitFullScriptIntoScenes } from './server/scriptChunker.ts';
@@ -57,6 +69,10 @@ interface RenderRequestBody {
   sceneCount?: number;
   sceneScripts?: string[];
   scenes?: IncomingSceneInput[];
+  // New: Devanagari text animation style (karaoke = word-highlight, reveal = line-by-line)
+  animationStyle?: HindiTextAnimationStyle;
+  // New: Motion infographic overlay level (off / light / full)
+  motionLevel?: 'off' | 'light' | 'full';
 }
 
 const jobs = new Map<string, RenderJob>();
@@ -360,6 +376,8 @@ async function processRenderJob(
     videoType: string;
     style: string;
     voiceId: string;
+    animationStyle: HindiTextAnimationStyle;
+    motionLevel: 'off' | 'light' | 'full';
     scenes: Array<{ visualPrompt: string; voiceScript: string; screenText: string }>;
   }
 ): Promise<void> {
@@ -381,6 +399,12 @@ async function processRenderJob(
   const midH = outH - headerH - footerH;
   const bgW = Math.round(midW * 1.1);
   const bgH = Math.round(midH * 1.1);
+
+  // Caption bottom reservation for motion infographic layer placement
+  const captionBottomReservedPx = isVertical ? 340 : 220;
+
+  // Resolve fonts directory once — used in ass= filter for Devanagari rendering
+  const hindiFontsDir = resolveHindiFontsDir();
 
   const activeScenes = payload.scenes;
   const totalScenes = activeScenes.length;
@@ -464,6 +488,7 @@ async function processRenderJob(
       const fps = 20;
       const totalFrames = Math.max(40, Math.round(sceneDurationSec * fps));
 
+      // --- Caption overlay SVG (dark card background — text is in ASS) ---
       const overlaySvg = buildCaptionOverlaySvg({
         width: outW,
         height: outH,
@@ -472,6 +497,7 @@ async function processRenderJob(
         voiceScript: prep.voiceScript,
       });
 
+      // --- Main Hindi caption ASS with Devanagari grapheme wrap + word timing ---
       const assContent = buildAnimatedScreenTextAss({
         width: outW,
         height: outH,
@@ -480,14 +506,45 @@ async function processRenderJob(
         voiceScript: prep.voiceScript,
         sceneDurationSec,
         wordTimings: prep.wordTimings,
+        animationStyle: payload.animationStyle,
       });
+
+      // --- Motion infographic ASS layer (particles, stat cards, EQ, progress bar) ---
+      const hasPhotoBackground =
+        prep.visualAsset?.source === 'ai_horde' ||
+        prep.visualAsset?.source === 'wikimedia';
+
+      const migContent = payload.motionLevel !== 'off'
+        ? buildMotionInfographicAss({
+            width: outW,
+            height: outH,
+            isVertical,
+            sceneNumber: i,
+            sceneDurationSec,
+            videoType: payload.videoType,
+            voiceScript: prep.voiceScript,
+            screenText: prep.screenText,
+            wordTimings: prep.wordTimings,
+            headerH,
+            footerH,
+            captionBottomReservedPx,
+            motionLevel: payload.motionLevel,
+            hasPhotoBackground,
+            fontName: HINDI_FONT_FAMILY,
+          })
+        : null;
 
       const overlaySvgPath = path.join(jobDir, `ov_${i}.svg`);
       const assPath = path.join(jobDir, `sub_${i}.ass`);
+      const migPath = path.join(jobDir, `mig_${i}.ass`);
       const clipPath = path.join(jobDir, `scene_${i}.mp4`);
+
       fs.writeFileSync(overlaySvgPath, overlaySvg, 'utf8');
       if (assContent) {
         fs.writeFileSync(assPath, assContent, 'utf8');
+      }
+      if (migContent) {
+        fs.writeFileSync(migPath, migContent, 'utf8');
       }
 
       let bgInputArgs: string[];
@@ -523,14 +580,23 @@ async function processRenderJob(
 
       job.stage = `Encoding scene ${i} of ${totalScenes} (${payload.videoType}) with animated text & audio...`;
 
+      // Improved audio: loudnorm for broadcast-level normalisation, then gentle limiting
       const audioFilter = prep.hasSpeechAudio
-        ? `[2:a]aresample=44100,aformat=channel_layouts=stereo,highpass=f=75,volume=2.8,alimiter=limit=0.95,apad,atrim=0:${sceneDurationSec}[a]`
+        ? `[2:a]aresample=44100,aformat=channel_layouts=stereo,highpass=f=75,loudnorm=I=-16:TP=-1.5:LRA=11,volume=1.6,alimiter=limit=0.95,apad,atrim=0:${sceneDurationSec}[a]`
         : `[2:a]aresample=44100,aformat=channel_layouts=stereo,atrim=0:${sceneDurationSec}[a]`;
 
-      const assStep = assContent ? `,ass='${assPath.replace(/'/g, "\\'")}'` : '';
+      // Build ASS filter strings with proper fontsdir for Devanagari font lookup
+      const captionAssFilter = assContent
+        ? `,${buildAssFilter(assPath, hindiFontsDir)}`
+        : '';
+      const migAssFilter = migContent
+        ? `,ass='${migPath.replace(/\\/g, '/').replace(/'/g, "\\'")}'`
+        : '';
+      const assChain = `${captionAssFilter}${migAssFilter}`;
+
       const fullVideoFilter = useLocked916Brand
-        ? `[0:v]zoompan=z='${zoomExpr}':d=${totalFrames}:x='${panXExpr}':y='ih/2-(ih/zoom/2)':s=${midW}x${midH}:fps=${fps}[vis];[vis]pad=${outW}:${outH}:0:${headerH}:0x060913[canvas];[canvas][1:v]overlay=0:0:shortest=1${assStep}[mid];[3:v]crop=iw:ih-4:0:2,scale=${outW}:${headerH}[hdr];[4:v]crop=iw:ih-4:0:2,scale=${outW}:${footerH}[ftr];[mid][hdr]overlay=0:0[withHdr];[withHdr][ftr]overlay=0:${outH - footerH},format=yuv420p[v]`
-        : `[0:v]zoompan=z='${zoomExpr}':d=${totalFrames}:x='${panXExpr}':y='ih/2-(ih/zoom/2)':s=${midW}x${midH}:fps=${fps}[bg];[bg][1:v]overlay=0:0:shortest=1${assStep},format=yuv420p[v]`;
+        ? `[0:v]zoompan=z='${zoomExpr}':d=${totalFrames}:x='${panXExpr}':y='ih/2-(ih/zoom/2)':s=${midW}x${midH}:fps=${fps}[vis];[vis]pad=${outW}:${outH}:0:${headerH}:0x060913[canvas];[canvas][1:v]overlay=0:0:shortest=1${assChain}[mid];[3:v]crop=iw:ih-4:0:2,scale=${outW}:${headerH}[hdr];[4:v]crop=iw:ih-4:0:2,scale=${outW}:${footerH}[ftr];[mid][hdr]overlay=0:0[withHdr];[withHdr][ftr]overlay=0:${outH - footerH},format=yuv420p[v]`
+        : `[0:v]zoompan=z='${zoomExpr}':d=${totalFrames}:x='${panXExpr}':y='ih/2-(ih/zoom/2)':s=${midW}x${midH}:fps=${fps}[bg];[bg][1:v]overlay=0:0:shortest=1${assChain},format=yuv420p[v]`;
 
       const ffmpegArgs = [
         '-y',
@@ -576,8 +642,12 @@ async function processRenderJob(
         '3.1',
         '-pix_fmt',
         'yuv420p',
+        // Improved quality: veryfast preset with crf 20 — better than ultrafast/23
+        // while still fast enough for Render.com free tier
         '-preset',
-        'ultrafast',
+        'veryfast',
+        '-crf',
+        '20',
         '-c:a',
         'aac',
         '-b:a',
@@ -634,7 +704,9 @@ async function processRenderJob(
         '-pix_fmt',
         'yuv420p',
         '-preset',
-        'ultrafast',
+        'veryfast',
+        '-crf',
+        '20',
         '-c:a',
         'aac',
         '-b:a',
@@ -705,7 +777,16 @@ async function startServer() {
       engine: ffmpegInfo,
       tts: 'Edge Neural Hindi TTS (Swara / Madhur)',
       fonts: ['Noto Sans Devanagari', 'DejaVu Sans'],
-      capabilities: ['mp4_render_3d', 'hindi_voiceover', 'topic_auto_facts', 'gemini_ai_scene_generation'],
+      capabilities: [
+        'mp4_render_3d',
+        'hindi_voiceover',
+        'topic_auto_facts',
+        'gemini_ai_scene_generation',
+        'devanagari_text_animation',
+        'motion_infographic_overlay',
+        'karaoke_caption_sync',
+        'reveal_caption_sync',
+      ],
     });
   };
 
@@ -1018,6 +1099,17 @@ async function startServer() {
     const formatId = body.formatId === 'youtube_16_9' ? 'youtube_16_9' : body.formatId === 'square_1_1' ? 'square_1_1' : 'shorts_9_16';
     const videoType = typeof body.videoType === 'string' ? body.videoType : '3d_realistic';
 
+    // Validate and default new animation/motion params
+    const rawAnimStyle = body.animationStyle;
+    const animationStyle: HindiTextAnimationStyle =
+      rawAnimStyle === 'reveal' ? 'reveal' : 'karaoke';
+
+    const rawMotionLevel = body.motionLevel;
+    const motionLevel: 'off' | 'light' | 'full' =
+      rawMotionLevel === 'off' ? 'off'
+      : rawMotionLevel === 'full' ? 'full'
+      : 'light';
+
     const jobId = `hvs_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const job: RenderJob = {
       jobId,
@@ -1037,6 +1129,8 @@ async function startServer() {
       videoType,
       style: typeof body.style === 'string' ? body.style : 'Educational / Explainer',
       voiceId: typeof body.voiceId === 'string' ? body.voiceId : 'hi_swara_f',
+      animationStyle,
+      motionLevel,
       scenes: normalizedScenes,
     });
 
